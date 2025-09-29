@@ -5,6 +5,7 @@
 #include <string.h>
 #include <errno.h>
 
+// DJB2 hash function for strings
 unsigned long hash_djb2(const char *str) {
     unsigned long hash = 5381;
     int c;
@@ -15,111 +16,119 @@ unsigned long hash_djb2(const char *str) {
     return hash;
 }
 
+// Helper function to duplicate an int on the heap.
+// Works like strdup but for ints.
+int* intdup(int value) {
+    int* p = malloc(sizeof(int)); // Allocate space for one int
+    if (p != NULL) {
+        *p = value; // Copy the value into heap space
+    }
+    return p;
+}
+
 typedef struct Node {
-  char* key; // Pointer to key string
-  char* value; // Pointer to value string
-  struct Node* next; // Pointer to next item in linked list
+  char* key;       // Pointer to key string
+  int* value;      // Pointer to value int (we own this, malloced by intdup)
+  struct Node* next;     // Pointer to next item in linked list
   struct Node* previous; // Pointer to previous item in linked list
 } Node;
 
 typedef struct Hashtable {
-  size_t size; // Size, so we don't have to rely on a macro
-  Node** table; // Pointer to Node pointer array
+  size_t size;    // Size, so we don't have to rely on a macro
+  Node** table;   // Pointer to Node pointer array
 } Hashtable;
 
+// Make a hashtable of a given size
 Hashtable* create_hashtable(size_t size) {
   Hashtable* hashtable = (Hashtable*)malloc(sizeof(Hashtable));
 
-  Node** thetable = calloc(size, sizeof(Node*)); // Set all the nodes to NULL pointers at the beginning, to show that they are empty
+  Node** thetable = calloc(size, sizeof(Node*)); // Set all slots to NULL at the beginning
   hashtable->table = thetable;
   hashtable->size = size;
 
   return hashtable;
 }
 
-int table_add(Hashtable* hashtable, char* key, char* value) {
+// Add a key/value pair to the hashtable
+int table_add(Hashtable* hashtable, char* key, int value) {
   unsigned long hash = hash_djb2(key);
-  size_t dictionary_index = hash % (hashtable->size); // Will always return a value between 0 and size-1 inclusive
+  size_t dictionary_index = hash % (hashtable->size); // Will always be in [0, size-1]
 
-  Node* tempnode = (hashtable->table)[dictionary_index]; // This is the pointer to the head of the linked list for the given dictionary index
+  Node* tempnode = (hashtable->table)[dictionary_index]; // Head of linked list for this slot
   
-  if (tempnode == NULL) { // It's empty (there is no head. There is no leading node.). We make a new one.
+  if (tempnode == NULL) { // It's empty. Make a new node.
     (hashtable->table)[dictionary_index] = (Node*)malloc(sizeof(Node));
     tempnode = (hashtable->table)[dictionary_index];
-    tempnode->key = strdup(key); // We take a copy in case the user decides to free his instance of the variable
-    tempnode->value = strdup(value); // Same thing here
-    tempnode->next = NULL; // There is no next one yet
-    tempnode->previous = NULL; // We are the head so there is no previous node
+    tempnode->key = strdup(key);         // Take a copy so user freeing won't break us
+    tempnode->value = intdup(value);     // Same thing for value
+    tempnode->next = NULL;               // No next one yet
+    tempnode->previous = NULL;           // We are head, so no previous
     return 0;
   }
 
-  // Slightly convoluted logic to loop through the linked list of nodes with the given dictionary index
+  // Otherwise, traverse the linked list
   while (tempnode != NULL) {
-    // This is the update case. We found the value, it is already in the table.
+    // Update case: key already exists
     if (strcmp(tempnode->key, key) == 0) {
-      free(tempnode->value); // We own this - we strduped it earlier.
-      tempnode->value = strdup(value); // The new value is added
+      free(tempnode->value);             // Free old heap int
+      tempnode->value = intdup(value);   // Replace with new one
       return 0;
     }
-    if (tempnode->next == NULL) break; // If we are on the last node, break out. We have not found a node with our key.
-
-    // The previous null check case was not true, so there is another node after this one. 
-    tempnode = (Node *)(tempnode->next);
+    if (tempnode->next == NULL) break;   // End of list, key not found
+    tempnode = tempnode->next;           // Move on
   }
 
-  // We did not find a node with the key provided. We must add one at the end of the linked list for this dictionary index.
+  // Key not found: add at end of list
   Node* next_prep = (Node*)malloc(sizeof(Node));
   tempnode->next = next_prep;
-  next_prep->key = strdup(key); // Again, strduping to make sure we have ownership of the values in the dictionary.
-  next_prep->value = strdup(value); // Otherwise, they may get free'd if the caller decides to free them. 
+  next_prep->key = strdup(key);          // Own our copy of the string
+  next_prep->value = intdup(value);      // Own our copy of the int
   next_prep->previous = tempnode;
   next_prep->next = NULL;
   return 0;
 }
 
+// Remove a key/value pair from the hashtable
 int table_remove(Hashtable* hashtable, char* key) {
   unsigned long hash = hash_djb2(key);
   size_t dictionary_index = hash % (hashtable->size);
   Node* tempnode = (hashtable->table)[dictionary_index];
 
-  if (tempnode == NULL) { errno = ENOENT; return -1; } // It does not exist. Thus, we create problems for the user to handle. Mwahahaha
+  if (tempnode == NULL) { errno = ENOENT; return -1; } // Slot empty, key not found
 
+  // Traverse linked list until we find the key
   while (strcmp(tempnode->key, key) != 0) {
-    if (tempnode->next == NULL) {
-      // The last node is not it and we have not found the desired key.
+    if (tempnode->next == NULL) { // End of list, not found
       errno = ENOENT;
       return -1;
     }
-    // We have not yet reached the end. We continue down the linked list.
-    tempnode = (Node *)(tempnode->next);
+    tempnode = tempnode->next;
   }
 
-
-  // Are all of these really necessary?
-
+  // Found it. Now handle different linked list cases.
   if (tempnode->previous == NULL && tempnode->next == NULL) {
-    // There is not a node before me and there is not a node after me. I am the only node with my dictionary index.
+    // Only node in this slot
     (hashtable->table)[dictionary_index] = NULL;
 
   } else if (tempnode->next != NULL && tempnode->previous != NULL) {
-    // There is a node after me and a node before me.
-    (tempnode->next)->previous = tempnode->previous; // Hey, node after me! (The node before you) (previously me) is now the node before me!
-    (tempnode->previous)->next = tempnode->next; // Hey, node before me! (The node after you) (previously me) is now the node after me!
+    // Node in the middle
+    (tempnode->next)->previous = tempnode->previous;
+    (tempnode->previous)->next = tempnode->next;
 
   } else if (tempnode->next != NULL && tempnode->previous == NULL) {
-    // There is a node after me and not a node before me.
-    (hashtable->table)[dictionary_index] = tempnode->next; // Set the dictionary index pointer to point at the node after me. It is the new head.
-    (tempnode->next)->previous = NULL; // It does not have a node before it now. It is the head.
+    // Head node, with something after it
+    (hashtable->table)[dictionary_index] = tempnode->next;
+    (tempnode->next)->previous = NULL;
 
-  }  else if (tempnode->next == NULL && tempnode->previous != NULL) {
-    // There is not a node after me and there is a node before me.
-    (tempnode->previous)->next = NULL; // Hey, node before me! I no longer exist.
+  } else if (tempnode->next == NULL && tempnode->previous != NULL) {
+    // Tail node, with something before it
+    (tempnode->previous)->next = NULL;
 
   } else {
-    return -1; // tf?
+    return -1; // Should never happen
   }
 
-  // Ritual suicide.
+  // Free this node and its owned data
   free(tempnode->key);
   free(tempnode->value);
   free(tempnode);
@@ -127,31 +136,28 @@ int table_remove(Hashtable* hashtable, char* key) {
   return 0;
 }
 
-char* table_get(Hashtable* hashtable, char* key) {
+// Lookup a key in the hashtable
+int* table_get(Hashtable* hashtable, char* key) {
   unsigned long hash = hash_djb2(key);
   size_t dictionary_index = hash % (hashtable->size);
 
   Node* tempnode = (hashtable->table)[dictionary_index];
 
   while (tempnode != NULL) {
-    // If its not NULL, check if the key matches.
     if (strcmp(tempnode->key, key) == 0) {
-      // strdup here would be safer. But it also almost doubles time taken. The caller needs to be careful not to free the pointer they are given.
-      return tempnode->value;
+      return tempnode->value; // Return pointer to int (caller does not own this)
     }
     tempnode = tempnode->next;
   }
 
-  // If we got to this point, we did not find a node, and broke out of the loop because the new node in the linked list was NULL.
-  errno = ENOENT;
+  errno = ENOENT; // Key not found
   return NULL;
 }
 
-
+// Free everything in the hashtable
 void free_hashtable(Hashtable* hashtable) {
     for (size_t node_pointer_index = 0; node_pointer_index < hashtable->size; node_pointer_index++) {
         Node* node = (hashtable->table)[node_pointer_index];
-        // Just go down the linked list freeing everybody
         while (node) {
             Node* next = node->next;
             free(node->key);
